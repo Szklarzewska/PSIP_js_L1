@@ -1,4 +1,7 @@
-"""Etap 2. Mapa PostGIS z podkładem OSM, importem SHP i panelem warstw."""
+"""Etap 3. Mapa PostGIS z podkładem OSM, importem SHP i panelem warstw."""
+from iop_weights import WAGI_IVRF
+from PIL import ImageDraw
+import re
 import json
 import math
 import os
@@ -115,6 +118,14 @@ class IOPApplication:
         self.order = ["H3", "OSM"]  # Górny wiersz panelu jest na wierzchu.
         self.visible = {"H3": True, "OSM": True}
         self.imported = {}
+        self.default_weights = {row[0]: float(row[1]) for row in WAGI_IVRF}
+        self.weights = self.default_weights.copy()
+        self.points = []
+        self.adding_point = False
+        self.dark = False
+        self.matches = []
+        self.visible["Punkty"] = True
+        self.order.insert(0, "Punkty")
         self.tile_pending = set()
         self.tile_queue = queue.Queue()
         self.tile_images = OrderedDict()
@@ -177,6 +188,9 @@ class IOPApplication:
         layers_tab = ttk.Frame(tabs, padding=8)
         tabs.add(data_tab, text="Baza i obiekt")
         tabs.add(layers_tab, text="Warstwy")
+        analysis = ttk.Frame(tabs, padding=6)
+        tabs.add(analysis, text="Analiza")
+        self.create_analysis(analysis)
         self.create_sidebar(data_tab)
         self.create_layers(layers_tab)
 
@@ -303,6 +317,207 @@ class IOPApplication:
     # LEGENDA
     # ========================================================
 
+    def create_analysis(self, parent):
+        def combo(values):
+            box = ttk.Combobox(parent, values=values, state="readonly")
+            box.current(0)
+            box.pack(fill="x")
+            return box
+
+        ttk.Label(parent, text="Klasa BDOT10k i waga IVRF").pack(anchor="w")
+        self.class_box = combo(list(self.weights))
+        self.weight_text = tk.StringVar()
+        self.class_box.bind("<<ComboboxSelected>>", self.show_weight)
+        self.show_weight()
+        ttk.Entry(parent, textvariable=self.weight_text).pack(fill="x")
+        ttk.Button(parent, text="Zastosuj wagę", command=self.apply_weight).pack(fill="x")
+        ttk.Button(parent, text="Przywróć wagi domyślne", command=self.reset_weights).pack(fill="x")
+        ttk.Label(parent, text="Wyszukaj w heksagonach H3").pack(anchor="w", pady=(8, 0))
+        self.field_box = combo(["ID", "IOP", "Liczba klas"])
+        self.query = ttk.Entry(parent)
+        self.query.pack(fill="x")
+        self.query.bind("<Return>", lambda event: self.search())
+        ttk.Button(parent, text="Szukaj", command=self.search).pack(fill="x")
+        self.results = tk.Listbox(parent, height=4, exportselection=False)
+        self.results.pack(fill="x")
+        self.results.bind("<<ListboxSelect>>", self.focus_result)
+        for label, action in [("Dodaj punkt", self.start_point), ("Zapisz punkty SHP", self.save_points),
+                              ("Zmień motyw", self.toggle_theme), ("Eksportuj widok do PDF", self.export_pdf)]:
+            ttk.Button(parent, text=label, command=action).pack(fill="x", pady=2)
+
+    def show_weight(self, event=None):
+        self.weight_text.set(str(self.weights[self.class_box.get()]))
+
+    def apply_weight(self):
+        try:
+            weight = float(self.weight_text.get().replace(",", "."))
+            if not -1 <= weight <= 1:
+                raise ValueError
+        except ValueError:
+            messagebox.showerror("IVRF", "Wpisz wagę od -1 do 1.")
+            return
+        self.weights[self.class_box.get()] = weight
+        self.update_scores()
+
+    def reset_weights(self):
+        self.weights = self.default_weights.copy()
+        self.show_weight()
+        self.update_scores()
+
+    def recalculate(self):
+        default = self.weights == self.default_weights
+        for feature in self.features:
+            if default and feature["stored"] is not None:
+                feature["iop"] = feature["stored"]
+            elif not feature["has_norm"]:
+                feature["iop"] = None
+            else:
+                # Liczba klas różni się między komórkami H3.
+                total = sum(v * w for v, w in zip(feature["norm"], self.weights.values()))
+                count = feature["classes"]
+                feature["iop"] = round(total / count, 2) if count else 0.0
+
+    def update_scores(self):
+        self.recalculate()
+        self.clear_results()
+        self.selected_id = None
+        self.details.set("Kliknij heksagon, aby odczytać przeliczony IOP.")
+        self.draw_map()
+        self.status.set("Zastosowano wagi w bieżącym widoku.")
+
+    def clear_results(self):
+        self.matches.clear()
+        self.results.delete(0, "end")
+
+    def search(self):
+        self.clear_results()
+        field = self.field_box.get()
+        query = self.query.get().strip()
+        if not query:
+            self.status.set("Podaj fragment ID albo warunek liczbowy, np. >=0,1.")
+            return
+        if field != "ID":
+            condition = re.fullmatch(r"(<=|>=|=|<|>)?\s*(-?\d+(?:[.,]\d+)?)", query)
+            if not condition:
+                messagebox.showerror("Wyszukiwanie", "Wpisz liczbę lub warunek, np. >=0,1.")
+                return
+            import operator
+            compare = {"<": operator.lt, "<=": operator.le, ">": operator.gt,
+                       ">=": operator.ge, "=": operator.eq}[condition[1] or "="]
+            target = float(condition[2].replace(",", "."))
+        for feature in self.features:
+            if field == "ID":
+                value = feature["id"]
+                found = query.lower() in value.lower()
+            else:
+                value = feature["iop"] if field == "IOP" else feature["classes"]
+                found = value is not None and compare(value, target)
+            if found:
+                self.matches.append(feature)
+                self.results.insert("end", f"{feature['id']}  ·  {value}")
+        self.status.set(f"Wyniki wyszukiwania: {len(self.matches)}")
+
+    def focus_result(self, event=None):
+        selected = self.results.curselection()
+        if selected:
+            feature = self.matches[selected[0]]
+            self.selected_id = feature["id"]
+            self.visible["H3"] = True
+            self.refresh_layers("H3")
+            self.details.set(f"H3 ID: {feature['id']}\nIOP: {feature['iop']}\nLiczba klas: {feature['classes']}")
+            self.fit_bounds(feature["bbox"])
+
+    def start_point(self):
+        self.measuring = False
+        self.adding_point = True
+        self.status.set("Kliknij położenie nowego punktu.")
+
+    def place_point(self, sx, sy):
+        self.adding_point = False
+        name = simpledialog.askstring("Nowy punkt", "Nazwa:", initialvalue=f"Punkt {len(self.points)+1}")
+        if name is None:
+            return
+        x, y = self.world_point(sx, sy)
+        self.points.append((name.strip() or f"Punkt {len(self.points)+1}", x, y))
+        self.visible["Punkty"] = True
+        self.refresh_layers("Punkty")
+        self.draw_map()
+        self.status.set("Dodano punkt. Użyj „Zapisz punkty SHP”, aby zachować go na dysku.")
+
+    def save_points(self):
+        if not self.points:
+            self.status.set("Dodaj przynajmniej jeden punkt.")
+            return
+        name = filedialog.asksaveasfilename(defaultextension=".shp", filetypes=[("Shapefile", "*.shp")])
+        if not name:
+            return
+        path = Path(name)
+        try:
+            import shapefile
+            with shapefile.Writer(str(path), shapeType=shapefile.POINT, encoding="utf-8") as writer:
+                writer.field("nazwa", "C", size=254)
+                for label, x, y in self.points:
+                    lon, lat = self.to_lonlat.transform(x, y)
+                    writer.point(lon, lat)
+                    writer.record(label)
+            path.with_suffix(".prj").write_text(CRS.from_epsg(4326).to_wkt("WKT1_ESRI"), encoding="utf-8")
+            path.with_suffix(".cpg").write_text("UTF-8", encoding="ascii")
+        except Exception as error:
+            messagebox.showerror("Zapis SHP", str(error))
+            return
+        self.status.set(f"Zapisano {len(self.points)} punktów: {path.name}")
+
+    def toggle_theme(self):
+        self.dark = not self.dark
+        bg, fg, field = ("#222831", "#f0f3f6", "#374151") if self.dark else ("#f1f3f5", "#202428", "#ffffff")
+        style = ttk.Style(self.root)
+        style.theme_use("clam")
+        style.configure(".", background=bg, foreground=fg, fieldbackground=field)
+        style.map("TCombobox", fieldbackground=[("readonly", field)], foreground=[("readonly", fg)])
+        style.map("TNotebook.Tab", background=[("selected", field)], foreground=[("selected", fg)])
+        self.canvas.configure(background=bg)
+        self.legend.configure(background=bg)
+        for box in (self.results, self.layers_box):
+            box.configure(background=field, foreground=fg)
+        self.refresh_layers("H3")
+
+    def export_pdf(self):
+        """Odtwarza widoczne elementy Canvas w kolejności ich narysowania."""
+        name = filedialog.asksaveasfilename(defaultextension=".pdf", filetypes=[("PDF", "*.pdf")])
+        if not name:
+            return
+        try:
+            width, height = self.canvas.winfo_width(), self.canvas.winfo_height()
+            page = Image.new("RGB", (width, height+32), self.canvas.cget("background"))
+            draw = ImageDraw.Draw(page)
+            photos = {str(photo): photo for photo in self.tile_photos}
+            for item in self.canvas.find_all():
+                kind = self.canvas.type(item)
+                coords = self.canvas.coords(item)
+                if kind == "image":
+                    photo = photos[self.canvas.itemcget(item, "image")]
+                    page.paste(ImageTk.getimage(photo).convert("RGB"), tuple(round(v) for v in coords))
+                elif kind in ("polygon", "oval"):
+                    fill = self.canvas.itemcget(item, "fill") or None
+                    outline = self.canvas.itemcget(item, "outline") or None
+                    if kind == "polygon":
+                        draw.polygon(coords, fill=fill, outline=outline)
+                    else:
+                        draw.ellipse(coords, fill=fill, outline=outline)
+                elif kind == "line":
+                    draw.line(coords, fill=self.canvas.itemcget(item,"fill"),
+                              width=max(1, round(float(self.canvas.itemcget(item,"width")))))
+                elif kind == "text":
+                    draw.text((coords[0], coords[1]-12), self.canvas.itemcget(item,"text"), fill="#111111")
+            draw.rectangle((0,height,width,height+32), fill="white")
+            draw.text((8,height+8), f"PSIP | H3 / IOP | {self.scale_text.get()}", fill="black")
+            page.save(name, "PDF", resolution=self.root.winfo_fpixels("1i"))
+        except Exception as error:
+            messagebox.showerror("Eksport PDF", str(error))
+            return
+        self.status.set(f"Zapisano {Path(name).name}")
+
+
     def create_layers(self, parent):
         self.layers_box = tk.Listbox(parent, height=8, exportselection=False)
         self.layers_box.pack(fill="x")
@@ -329,7 +544,9 @@ class IOPApplication:
             self.layers_box.insert("end", f"{mark}  {key}")
             if not self.visible[key]:
                 continue
-            if key == "OSM":
+            if key == "Punkty":
+                symbols.append("Punkty — niebieskie znaczniki")
+            elif key == "OSM":
                 symbols.append("OSM — podkład rastrowy")
             elif key == "H3":
                 symbols.append("H3 — kolor komórki oznacza IOP; szary = brak danych")
@@ -526,17 +743,20 @@ class IOPApplication:
 
             with connection.cursor() as cursor:
 
+                # Kolejność kolumn odpowiada kolejności klas w iop_weights.py.
+                columns = ", ".join(f'n."n_{name}"' for name in self.default_weights)
                 cursor.execute(f"""
                     SELECT
-                        h3_id,
-                        wsp_iop_norm,
-                        liczba_klas_iop,
+                        h.h3_id,
+                        h.wsp_iop_norm,
+                        h.liczba_klas_iop,
                         ST_AsGeoJSON(
-                            ST_Transform(geom, 3857),
+                            ST_Transform(h.geom, 3857),
                             3
-                        )
-                    FROM {table}
-                    ORDER BY h3_id
+                        ), {columns}
+                    FROM {table} AS h
+                    LEFT JOIN grid.iop_h3_r{resolution} AS n ON n.h3_id = h.h3_id
+                    ORDER BY h.h3_id
                 """)
 
                 rows = cursor.fetchall()
@@ -559,7 +779,7 @@ class IOPApplication:
 
         features = []
 
-        for h3_id, iop, classes, geom_json in rows:
+        for h3_id, iop, classes, geom_json, *normalized in rows:
 
             if geom_json is None:
                 continue
@@ -585,7 +805,10 @@ class IOPApplication:
             features.append({
                 "id": str(h3_id),
                 "iop": float(iop) if iop is not None else None,
-                "classes": classes,
+                "classes": classes or 0,
+                "stored": float(iop) if iop is not None else None,
+                "norm": [float(v or 0) for v in normalized],
+                "has_norm": any(v is not None for v in normalized),
                 "polygons": polygons,
                 "bbox": (
                     min(xs), min(ys),
@@ -596,6 +819,8 @@ class IOPApplication:
         self.measuring = False
         self.measure_points.clear()
         self.features = features
+        self.recalculate()
+        self.clear_results()
         self.selected_id = None
 
         self.details.set(
@@ -616,6 +841,7 @@ class IOPApplication:
     def fit_map(self):
 
         boxes = [feature["bbox"] for feature in self.features]
+        boxes.extend((x, y, x, y) for name, x, y in self.points)
         boxes.extend(layer["bounds"] for layer in self.imported.values())
         if not boxes:
             self.draw_map()
@@ -680,7 +906,11 @@ class IOPApplication:
         self.tile_photos.clear()
         for key in reversed(self.order):
             if self.visible[key]:
-                if key == "OSM":
+                if key == "Punkty":
+                    for name, x, y in self.points:
+                        sx, sy = self.world_to_screen(x, y)
+                        self.canvas.create_oval(sx-4, sy-4, sx+4, sy+4, fill="#2586ef", outline="#112244")
+                elif key == "OSM":
                     self.draw_osm()
                 elif key == "H3":
                     self.draw_hexagons()
@@ -756,7 +986,7 @@ class IOPApplication:
         for x, y in self.measure_points:
             sx, sy = self.world_to_screen(x, y)
             screen_points.extend((sx, sy))
-            self.canvas.create_oval(sx-4, sy-4, sx+4, sy+4, fill="navy")
+            self.canvas.create_oval(sx-4, sy-4, sx+4, sy+4, fill="navy", outline="#112244")
         if len(screen_points) == 4:
             self.canvas.create_line(*screen_points, fill="navy", width=2)
 
@@ -812,6 +1042,7 @@ class IOPApplication:
         self.coordinates.set(f"EPSG:4326   lon {lon:.5f}°   lat {lat:.5f}°")
 
     def start_measure(self):
+        self.adding_point = False
         self.measuring = True
         self.measure_points.clear()
         self.status.set("Kliknij początek odcinka.")
@@ -833,6 +1064,8 @@ class IOPApplication:
 
     def logout(self):
         # Połączenie SQL zamykamy po odczycie. Tutaj czyścimy dane sesji okna.
+        self.adding_point = False
+        self.clear_results()
         self.features.clear()
         self.selected_id = None
         self.password.set("")
@@ -1046,6 +1279,8 @@ class IOPApplication:
 
         if self.dragged:
             self.draw_map()
+        elif self.adding_point:
+            self.place_point(event.x, event.y)
         elif self.measuring:
             self.measure_click(event.x, event.y)
         else:
