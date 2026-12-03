@@ -1,5 +1,22 @@
-"""Etap 1. Odczyt PostGIS, współrzędne, skala, przybliżenie i pomiar."""
+"""Etap 2. Mapa PostGIS z podkładem OSM, importem SHP i panelem warstw."""
 import json
+import math
+import os
+import queue
+import time
+import urllib.request
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from tkinter import colorchooser, filedialog, simpledialog
+from PIL import Image, ImageTk
+from pyproj import CRS
+
+WORLD = 2 * math.pi * 6378137
+HALF = WORLD / 2
+CACHE_DIR = Path.home() / ".psip_h3_osm_cache"
+OSM_URL = "https://tile.openstreetmap.org/{z}/{x}/{y}.png"
+
 from pyproj import Geod, Transformer
 import tkinter as tk
 from tkinter import ttk, messagebox
@@ -23,32 +40,22 @@ BORDER_COLOR = "#777777"
 # KOLORY WSKAZNIKA IOP
 # ============================================================
 
-def iop_color(value):
-    """
-    -1 = czerwony
-     0 = bialy
-    +1 = zielony
-    """
-
-    value = max(-1.0, min(1.0, float(value)))
-
+def iop_color(value, low, high, negative, positive):
+    """Zero jest białe. W stronę granicy zakresu kolor staje się mocniejszy."""
+    if value is None:
+        return "#aaaaaa"
+    color = positive
+    fraction = value / high
     if value < 0:
-        t = value + 1.0
-        r = 255
-        g = round(255 * t)
-        b = round(255 * t)
-    else:
-        t = value
-        r = round(255 * (1 - t))
-        g = 255
-        b = round(255 * (1 - t))
+        color = negative
+        fraction = value / low
+    fraction = min(fraction, 1)
+    rgb = []
+    for start in (1, 3, 5):
+        channel = int(color[start:start + 2], 16)
+        rgb.append(round(255 + fraction * (channel - 255)))
+    return "#{:02x}{:02x}{:02x}".format(*rgb)
 
-    return f"#{r:02x}{g:02x}{b:02x}"
-
-
-# ============================================================
-# ODCZYT GEOMETRII GEOJSON
-# ============================================================
 
 def get_polygons(geometry):
     """
@@ -100,11 +107,27 @@ class IOPApplication:
         self.selected_id = None
 
         # Mapa pracuje w metrach, odczyt kursora podajemy w stopniach.
-        self.to_lonlat = Transformer.from_crs(2180, 4326, always_xy=True)
+        self.to_lonlat = Transformer.from_crs(3857, 4326, always_xy=True)
         self.geod = Geod(ellps="WGS84")
         self.measuring = False
         self.measure_points = []
+        self.style = (-1.0, 1.0, "#ff0000", "#00aa00")
+        self.order = ["H3", "OSM"]  # Górny wiersz panelu jest na wierzchu.
+        self.visible = {"H3": True, "OSM": True}
+        self.imported = {}
+        self.tile_pending = set()
+        self.tile_queue = queue.Queue()
+        self.tile_images = OrderedDict()
+        self.tile_photos = []
+        self.pool = ThreadPoolExecutor(max_workers=3)
+        self.draw_job = None
+        self.scale = 256 * 32 / WORLD
+        # Początkowy widok Polski w metrach Web Mercator.
+        self.offset_x = 450 - 2100000 * self.scale
+        self.offset_y = 300 + 6800000 * self.scale
         self.create_interface()
+        self.root.after(200, self.check_tiles)
+        self.root.protocol("WM_DELETE_WINDOW", self.close)
 
     # ========================================================
     # INTERFEJS
@@ -148,7 +171,14 @@ class IOPApplication:
         sidebar.pack(side="left", fill="y", padx=(0, 12))
         sidebar.pack_propagate(False)
 
-        self.create_sidebar(sidebar)
+        tabs = ttk.Notebook(sidebar)
+        tabs.pack(fill="both", expand=True)
+        data_tab = ttk.Frame(tabs)
+        layers_tab = ttk.Frame(tabs, padding=8)
+        tabs.add(data_tab, text="Baza i obiekt")
+        tabs.add(layers_tab, text="Warstwy")
+        self.create_sidebar(data_tab)
+        self.create_layers(layers_tab)
 
         map_area = ttk.Frame(content)
         map_area.pack(side="right", fill="both", expand=True)
@@ -266,72 +296,170 @@ class IOPApplication:
             command=self.fit_map,
         ).pack(fill="x", pady=(8, 0))
 
-        self.create_legend(parent)
+
         self.create_details(parent)
 
     # ========================================================
     # LEGENDA
     # ========================================================
 
-    def create_legend(self, parent):
+    def create_layers(self, parent):
+        self.layers_box = tk.Listbox(parent, height=8, exportselection=False)
+        self.layers_box.pack(fill="x")
+        row = ttk.Frame(parent)
+        row.pack(fill="x")
+        for label, action in [("Pokaż/ukryj", self.toggle_layer),
+                              ("↑", lambda: self.move_layer(-1)),
+                              ("↓", lambda: self.move_layer(1))]:
+            ttk.Button(row, text=label, width=9, command=action).pack(side="left")
+        ttk.Button(parent, text="Wczytaj SHP", command=self.choose_shp).pack(fill="x", pady=6)
+        ttk.Button(parent, text="Styl IOP", command=self.edit_style).pack(fill="x")
+        ttk.Label(parent, text="Legenda", font=("Segoe UI", 11, "bold")).pack(anchor="w", pady=6)
+        self.legend = tk.Canvas(parent, height=46, highlightthickness=0)
+        self.legend.pack(fill="x")
+        self.symbols = tk.StringVar()
+        ttk.Label(parent, textvariable=self.symbols, wraplength=235).pack(anchor="w")
+        self.refresh_layers("H3")
 
-        frame = ttk.LabelFrame(
-            parent,
-            text="Legenda przejezdnosci",
-            padding=10,
-        )
-        frame.pack(fill="x", pady=(0, 12))
+    def refresh_layers(self, selected):
+        self.layers_box.delete(0, "end")
+        symbols = []
+        for key in self.order:
+            mark = "✓" if self.visible[key] else "–"
+            self.layers_box.insert("end", f"{mark}  {key}")
+            if not self.visible[key]:
+                continue
+            if key == "OSM":
+                symbols.append("OSM — podkład rastrowy")
+            elif key == "H3":
+                symbols.append("H3 — kolor komórki oznacza IOP; szary = brak danych")
+            else:
+                symbols.append(f'{key} — {self.imported[key]["symbol"]}')
+        self.layers_box.selection_set(self.order.index(selected))
+        self.symbols.set("\n".join(symbols))
+        self.legend.delete("all")
+        if self.visible["H3"]:
+            low, high = self.style[:2]
+            for x in range(201):
+                value = low + (high - low) * x / 200
+                self.legend.create_line(x+8, 3, x+8, 17, fill=iop_color(value, *self.style))
+            for x, label, anchor in [(8, low, "w"), (208, high, "e")]:
+                self.legend.create_text(x, 30, text=f"{label:g}", anchor=anchor)
 
-        legend = tk.Canvas(
-            frame,
-            width=240,
-            height=40,
-            highlightthickness=0,
-        )
-        legend.pack(fill="x")
+    def toggle_layer(self):
+        selection = self.layers_box.curselection()
+        if selection:
+            key = self.order[selection[0]]
+            self.visible[key] = not self.visible[key]
+            self.refresh_layers(key)
+            self.draw_map()
 
-        width = 240
+    def move_layer(self, direction):
+        selection = self.layers_box.curselection()
+        if not selection:
+            return
+        old = selection[0]
+        new = old + direction
+        if 0 <= new < len(self.order):
+            key = self.order.pop(old)
+            self.order.insert(new, key)
+            self.refresh_layers(key)
+            self.draw_map()
 
-        for x in range(width):
+    def edit_style(self):
+        low, high, negative, positive = self.style
+        low = simpledialog.askstring("Styl IOP", "Dolna granica:", initialvalue=str(low))
+        if low is None:
+            return
+        high = simpledialog.askstring("Styl IOP", "Górna granica:", initialvalue=str(high))
+        if high is None:
+            return
+        try:
+            low = float(low.replace(",", "."))
+            high = float(high.replace(",", "."))
+        except ValueError:
+            messagebox.showerror("Styl IOP", "Wpisz granice jako liczby, np. -0,5 i 0,5.")
+            return
+        if not (math.isfinite(low) and math.isfinite(high) and low < 0 < high):
+            messagebox.showerror("Styl IOP", "Zakres musi obejmować zero między dwiema skończonymi granicami.")
+            return
+        negative = colorchooser.askcolor(negative, title="Kolor dla dolnej granicy")[1]
+        if not negative:
+            return
+        positive = colorchooser.askcolor(positive, title="Kolor dla górnej granicy")[1]
+        if positive:
+            self.style = (low, high, negative, positive)
+            self.refresh_layers("H3")
+            self.draw_map()
 
-            value = -1 + 2 * x / (width - 1)
+    def choose_shp(self):
+        name = filedialog.askopenfilename(filetypes=[("Shapefile", "*.shp")])
+        if not name:
+            return
+        path = Path(name)
+        try:
+            prj = path.with_suffix(".prj")
+            if prj.exists():
+                crs = CRS.from_wkt(prj.read_text(encoding="utf-8-sig"))
+            else:
+                crs = simpledialog.askstring("Układ warstwy", "Brak .prj. Podaj znany kod EPSG:")
+                if not crs:
+                    return
+            self.load_shp(path, crs)
+        except Exception as error:
+            messagebox.showerror("Import SHP", str(error))
 
-            legend.create_line(
-                x, 0,
-                x, 20,
-                fill=iop_color(value),
-            )
+    def load_shp(self, path, crs):
+        try:
+            import shapefile
+        except ImportError as error:
+            raise ValueError("Do importu SHP zainstaluj pyshp w środowisku projektu.") from error
+        transform = Transformer.from_crs(crs, 3857, always_xy=True)
+        parts = []
+        # SHP przechowuje także linie wieloczęściowe i osobne pierścienie granic.
+        with shapefile.Reader(str(path)) as reader:
+            shape_type = reader.shapeType % 10
+            if shape_type not in (1, 3, 5, 8):
+                raise ValueError("Obsługiwane geometrie: punkty, linie i poligony.")
+            for shape in reader.iterShapes():
+                if not shape.points:
+                    continue
+                points = list(transform.itransform(shape.points, errcheck=True))
+                starts = list(shape.parts) or [0]
+                ends = starts[1:] + [len(points)]
+                for start, end in zip(starts, ends):
+                    if end > start:
+                        parts.append(points[start:end])
+        if not parts:
+            raise ValueError("Plik nie zawiera geometrii.")
+        bounds = (min(x for part in parts for x, y in part), min(y for part in parts for x, y in part),
+                  max(x for part in parts for x, y in part), max(y for part in parts for x, y in part))
+        key = path.name
+        suffix = 2
+        while key in self.order:
+            key = f"{path.name} ({suffix})"
+            suffix += 1
+        symbols = {1:"fioletowe punkty", 8:"fioletowe punkty", 3:"fioletowe linie", 5:"fioletowe granice poligonów"}
+        self.imported[key] = dict(parts=parts, kind=shape_type, bounds=bounds, symbol=symbols[shape_type])
+        self.order.insert(0, key)
+        self.visible[key] = True
+        self.refresh_layers(key)
+        self.fit_bounds(bounds)
+        self.status.set(f"Wczytano {key}")
 
-        legend.create_text(
-            3, 30,
-            text="-1",
-            anchor="w",
-        )
+    def draw_imported(self, key):
+        layer = self.imported[key]
+        for part in layer["parts"]:
+            coords = []
+            for x, y in part:
+                sx, sy = self.world_to_screen(x, y)
+                if layer["kind"] in (1, 8):
+                    self.canvas.create_oval(sx-3, sy-3, sx+3, sy+3, fill="#7027ae", outline="")
+                else:
+                    coords.extend((sx, sy))
+            if len(coords) >= 4:
+                self.canvas.create_line(coords, fill="#7027ae", width=2)
 
-        legend.create_text(
-            width / 2, 30,
-            text="0",
-        )
-
-        legend.create_text(
-            width - 3, 30,
-            text="+1",
-            anchor="e",
-        )
-
-        ttk.Label(
-            frame,
-            text=(
-                "Czerwony: utrudniona przejezdnosc\n"
-                "Bialy: wynik neutralny\n"
-                "Zielony: korzystna przejezdnosc"
-            ),
-            justify="left",
-        ).pack(anchor="w", pady=(7, 0))
-
-    # ========================================================
-    # INFORMACJE O HEKSAGONIE
-    # ========================================================
 
     def create_details(self, parent):
 
@@ -404,7 +532,7 @@ class IOPApplication:
                         wsp_iop_norm,
                         liczba_klas_iop,
                         ST_AsGeoJSON(
-                            ST_Transform(geom, 2180),
+                            ST_Transform(geom, 3857),
                             3
                         )
                     FROM {table}
@@ -487,10 +615,11 @@ class IOPApplication:
 
     def fit_map(self):
 
-        if not self.features:
+        boxes = [feature["bbox"] for feature in self.features]
+        boxes.extend(layer["bounds"] for layer in self.imported.values())
+        if not boxes:
             self.draw_map()
             return
-        boxes = [feature["bbox"] for feature in self.features]
         bounds = (min(b[0] for b in boxes), min(b[1] for b in boxes),
                   max(b[2] for b in boxes), max(b[3] for b in boxes))
         self.fit_bounds(bounds)
@@ -548,15 +677,28 @@ class IOPApplication:
         self.canvas.delete("all")
         self.item_lookup = {}
 
-        if not self.features:
-            self.scale_text.set("Skala —")
-            return
+        self.tile_photos.clear()
+        for key in reversed(self.order):
+            if self.visible[key]:
+                if key == "OSM":
+                    self.draw_osm()
+                elif key == "H3":
+                    self.draw_hexagons()
+                else:
+                    self.draw_imported(key)
+        self.draw_measurement()
+        if self.visible["OSM"]:
+            self.canvas.create_text(6, self.canvas.winfo_height()-6, anchor="sw",
+                                    text="© OpenStreetMap contributors", fill="#111111")
 
         # Skala to stosunek metrów na mapie do metrów na monitorze.
         pixels_per_metre = self.root.winfo_fpixels("1i") / 0.0254
-        denominator = round(pixels_per_metre / self.scale)
+        _, center_y = self.world_point(0, self.canvas.winfo_height()/2)
+        _, latitude = self.to_lonlat.transform(0, center_y)
+        denominator = round(pixels_per_metre * math.cos(math.radians(latitude)) / self.scale)
         self.scale_text.set(f"Skala ok. 1:{denominator:,}".replace(",", " "))
 
+    def draw_hexagons(self):
         width = self.canvas.winfo_width()
         height = self.canvas.winfo_height()
 
@@ -578,12 +720,7 @@ class IOPApplication:
             ):
                 continue
 
-            iop = feature["iop"]
-
-            if iop is None:
-                fill = "#aaaaaa"
-            else:
-                fill = iop_color(iop)
+            fill = iop_color(feature["iop"], *self.style)
 
             selected = (
                 feature["id"] == self.selected_id
@@ -614,6 +751,7 @@ class IOPApplication:
 
                 self.item_lookup[item_id] = feature
 
+    def draw_measurement(self):
         screen_points = []
         for x, y in self.measure_points:
             sx, sy = self.world_to_screen(x, y)
@@ -634,6 +772,8 @@ class IOPApplication:
 
         for item_id in reversed(items):
 
+            if "basemap" in self.canvas.gettags(item_id):
+                return
             feature = self.item_lookup.get(item_id)
 
             if feature is None:
@@ -667,15 +807,11 @@ class IOPApplication:
         return (sx - self.offset_x) / self.scale, (self.offset_y - sy) / self.scale
 
     def show_coordinates(self, event):
-        if self.features:
-            x, y = self.world_point(event.x, event.y)
-            lon, lat = self.to_lonlat.transform(x, y)
-            self.coordinates.set(f"EPSG:4326   lon {lon:.5f}°   lat {lat:.5f}°")
+        x, y = self.world_point(event.x, event.y)
+        lon, lat = self.to_lonlat.transform(x, y)
+        self.coordinates.set(f"EPSG:4326   lon {lon:.5f}°   lat {lat:.5f}°")
 
     def start_measure(self):
-        if not self.features:
-            self.status.set("Najpierw wczytaj heksagony.")
-            return
         self.measuring = True
         self.measure_points.clear()
         self.status.set("Kliknij początek odcinka.")
@@ -705,6 +841,173 @@ class IOPApplication:
         self.coordinates.set("EPSG:4326 —")
         self.details.set("Kliknij heksagon na mapie.")
         self.status.set("Wylogowano.")
+        self.draw_map()
+
+    def tile_file(self, key):
+        z, x, y = key
+        return CACHE_DIR / str(z) / str(x) / f"{y}.png"
+
+    def request_tile(self, key):
+        # Tylko główny wątek aktualizuje listę oczekujących kafelków.
+        if key not in self.tile_pending:
+            self.tile_pending.add(key)
+            self.pool.submit(self.download_tile, key)
+
+    def download_tile(self, key):
+        path = self.tile_file(key)
+        temp = None
+        try:
+            import tempfile
+            z, x, y = key
+            request = urllib.request.Request(OSM_URL.format(z=z, x=x, y=y),
+                                             headers={"User-Agent": "PSIP-H3-Geoportal/2.0"})
+            with urllib.request.urlopen(request, timeout=6) as response:
+                data = response.read()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as file:
+                temp = Path(file.name)
+                file.write(data)
+            with Image.open(temp) as image:
+                image.verify()
+            temp.replace(path)
+            success = True
+        except (OSError, ValueError):
+            success = False
+        finally:
+            if temp is not None:
+                temp.unlink(missing_ok=True)
+        self.tile_queue.put((key, success))
+
+    def check_tiles(self):
+        changed = False
+        while not self.tile_queue.empty():
+            key, success = self.tile_queue.get_nowait()
+            if success:
+                self.tile_pending.discard(key)
+                changed = True
+            else:
+                # Podczas przerwy sieciowej ograniczamy ponowne próby.
+                self.root.after(60000, self.tile_pending.discard, key)
+        if changed and self.visible["OSM"]:
+            self.schedule_draw()
+        self.root.after(200, self.check_tiles)
+
+    def close(self):
+        self.pool.shutdown(wait=False, cancel_futures=True)
+        self.root.destroy()
+
+
+    def draw_osm(self):
+        """Rysuje kafelki OpenStreetMap."""
+
+        if Image is None:
+            return
+
+        if self.scale <= 0:
+            return
+
+        width = max(self.canvas.winfo_width(), 1)
+        height = max(self.canvas.winfo_height(), 1)
+
+        # Poziom zoomu podkladu.
+        z = max(
+            0,
+            min(
+                19,
+                round(math.log2(self.scale * WORLD / 256))
+            )
+        )
+
+        n = 2 ** z
+        tile_m = WORLD / n
+        tile_px = tile_m * self.scale
+
+        if tile_px <= 0:
+            return
+
+        left = (-self.offset_x / self.scale + HALF) / tile_m
+        right = ((width - self.offset_x) / self.scale + HALF) / tile_m
+
+        top = (HALF - self.offset_y / self.scale) / tile_m
+        bottom = (
+            HALF - (self.offset_y - height) / self.scale
+        ) / tile_m
+
+        x1 = math.floor(left)
+        x2 = math.ceil(right)
+
+        y1 = math.floor(top)
+        y2 = math.ceil(bottom)
+
+        # Ograniczamy liczbe jednoczesnych kafelkow.
+        if (x2 - x1) * (y2 - y1) > 64:
+            return
+
+        size = max(1, round(tile_px))
+
+        for tx in range(x1, x2):
+
+            if not 0 <= tx < n:
+                continue
+
+            for ty in range(y1, y2):
+
+                if not 0 <= ty < n:
+                    continue
+
+                key = (z, tx, ty)
+                path = self.tile_file(key)
+
+                if not path.exists():
+                    self.request_tile(key)
+                    continue
+
+                try:
+                    # LRU: nie przeskalowujemy kafelka ponownie,
+                    # jesli juz zostal wyswietlony w tym rozmiarze.
+                    cache_key = (z, tx, ty, size)
+                    photo = self.tile_images.get(cache_key)
+                    if photo is None:
+                        with Image.open(path) as image:
+                            resized = image.convert("RGB").resize(
+                                (size, size), Image.Resampling.BILINEAR
+                            )
+                        photo = ImageTk.PhotoImage(resized)
+                        self.tile_images[cache_key] = photo
+                        if len(self.tile_images) > 90:
+                            self.tile_images.popitem(last=False)
+                    else:
+                        self.tile_images.move_to_end(cache_key)
+                    self.tile_photos.append(photo)
+
+                    wx = -HALF + tx * tile_m
+                    wy = HALF - ty * tile_m
+
+                    sx = wx * self.scale + self.offset_x
+                    sy = -wy * self.scale + self.offset_y
+
+                    self.canvas.create_image(
+                        sx,
+                        sy,
+                        image=photo,
+                        tags=("basemap",),
+                        anchor="nw"
+                    )
+
+                except (OSError, ValueError):
+                    self.request_tile(key)
+
+    def schedule_draw(self):
+
+        if self.draw_job is None:
+            self.draw_job = self.root.after(
+                100,
+                self.deferred_draw
+            )
+
+    def deferred_draw(self):
+
+        self.draw_job = None
         self.draw_map()
 
     def on_press(self, event):
@@ -758,9 +1061,6 @@ class IOPApplication:
 
     def on_zoom(self, event):
 
-        if not self.features:
-            return
-
         if getattr(event, "num", None) == 4:
             factor = 1.2
 
@@ -775,7 +1075,7 @@ class IOPApplication:
 
         new_scale = self.scale * factor
 
-        if not 0.000001 <= new_scale <= 1000:
+        if not 256 / WORLD <= new_scale <= 256 * 2**19 / WORLD:
             return
 
         # Zachowujemy pozycje kursora podczas zoomu.
